@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +13,8 @@ import (
 	"github.com/Masterminds/sprig/v3"
 	"github.com/isobit/cli"
 	"gopkg.in/yaml.v3"
+
+	internalFunctions "github.com/isobit/tmpl/internal/functions"
 )
 
 func main() {
@@ -28,26 +29,35 @@ func main() {
 		Data can be specified as explicit top-level keys as flags, or as a
 		JSON/TOML/YAML data file. All environment variables are available by
 		default on the ".Env" data key.
-
-		When -i/--in-place is specified, output is written to the same file
-		name as each template file, but with the ".tmpl" extension trimmed.
 	`)
 	cmd.Parse().RunFatal()
 }
 
 type Cmd struct {
+	Debug         bool     `cli:"hidden"`
 	ErrMissingKey bool     `cli:"short=e,help=error for missing keys"`
+	Data          []string `cli:"name=data,short=D,append,placeholder=KEY=VAL,nodefault,help=set top-level data keys; use KEY=@FILENAME to load a file's contents (can be specified multiple times)"`
 	DataFilenames []string `cli:"name=data-file,short=d,append,placeholder=FILENAME,nodefault,help=file to load data from (can be specified multiple times)"`
-	Data          []string `cli:"name=data,short=D,append,placeholder=KEY=VAL,nodefault,help=set top-level data keys (can be specified multiple times)"`
 	NoEnv         bool     `cli:"hidden,help=disable including environment variables as data at .Env"`
-	InPlace       bool     `cli:"short=i,help=write to output files instead of writing to stdout"`
+	TemplateName  string   `cli:"short=t,placeholder=NAME,help=name of the defined template to execute (defaults to the first file)"`
 	Files         []string `cli:"args"`
 }
 
-func (cmd *Cmd) Run() error {
+func (cmd *Cmd) debugf(format string, a ...any) {
+	if !cmd.Debug {
+		return
+	}
+	if len(format) > 0 && format[len(format)-1] != '\n' {
+		format = format + "\n"
+	}
+	fmt.Fprintf(os.Stderr, format, a...)
+}
+
+func (cmd *Cmd) data() (map[string]any, error) {
 	data := map[string]any{}
 
 	if !cmd.NoEnv {
+		cmd.debugf("setting Env from env vars")
 		env := map[string]string{}
 		for _, keyval := range os.Environ() {
 			key, val, _ := strings.Cut(keyval, "=")
@@ -57,134 +67,129 @@ func (cmd *Cmd) Run() error {
 	}
 
 	for _, filename := range cmd.DataFilenames {
+		cmd.debugf("reading data file: %s", filename)
 		dataData, err := os.ReadFile(filename)
 		if err != nil {
-			return err
+			return data, err
 		}
 
 		switch filepath.Ext(filename) {
 		case ".json":
 			if err := json.Unmarshal(dataData, &data); err != nil {
-				return err
+				return data, err
 			}
 		case ".yaml":
 			if err := yaml.Unmarshal(dataData, &data); err != nil {
-				return err
+				return data, err
 			}
 		case ".toml":
 			if err := toml.Unmarshal(dataData, &data); err != nil {
-				return err
+				return data, err
 			}
 		default:
-			return fmt.Errorf("data file has unsupported format: %s", filename)
+			return data, fmt.Errorf("data file has unsupported format: %s", filename)
 		}
 	}
+
 	for _, s := range cmd.Data {
 		key, value, _ := strings.Cut(s, "=")
-		data[key] = value
-	}
-
-	stdinStat, _ := os.Stdin.Stat()
-	if stdinStat.Mode()&os.ModeCharDevice == 0 {
-		text, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return fmt.Errorf("error reading template from stdin: %w", err)
-		}
-
-		tmpl, err := cmd.newTemplate().Parse(string(text))
-		if err != nil {
-			return fmt.Errorf("error parsing template from stdin: %w", err)
-		}
-
-		if err := tmpl.Execute(os.Stdout, data); err != nil {
-			return fmt.Errorf("error executing template from stdin: %w", err)
+		cmd.debugf("adding data key from arguments: %s", key)
+		switch {
+		case strings.HasPrefix(value, "@@"):
+			data[key] = value[1:]
+		case strings.HasPrefix(value, "@"):
+			filename := value[1:]
+			cmd.debugf("reading data key %s from file: %s", key, filename)
+			contents, err := os.ReadFile(filename)
+			if err != nil {
+				return data, fmt.Errorf("failed to read file for data key %s: %w", key, err)
+			}
+			data[key] = string(contents)
+		default:
+			data[key] = value
 		}
 	}
+
+	return data, nil
+}
+
+func (cmd *Cmd) Run() error {
+	if len(cmd.Files) < 1 {
+		return cli.UsageErrorf("at least one template file is required")
+	}
+
+	var t *template.Template
 
 	for _, filename := range cmd.Files {
-		text, err := os.ReadFile(filename)
-		if err != nil {
-			return fmt.Errorf("error reading template file %s: %w", filename, err)
-		}
-
-		tmpl, err := cmd.newTemplate().Parse(string(text))
-		if err != nil {
-			return fmt.Errorf("error parsing template file %s: %w", filename, err)
-		}
-
-		var out io.Writer
-		if cmd.InPlace {
-			outFilename := strings.TrimSuffix(filename, ".tmpl")
-			fmt.Fprintf(os.Stderr, "writing %s\n", outFilename)
-			inInfo, err := os.Stat(filename)
-			if err != nil {
-				return fmt.Errorf("error getting mode of template file %s: %w", filename, err)
-			}
-			outFile, err := os.OpenFile(outFilename, os.O_RDWR|os.O_CREATE|os.O_TRUNC, inInfo.Mode())
-			defer outFile.Close()
-			out = outFile
+		var name, text string
+		var err error
+		if filename == "-" {
+			name, text, err = cmd.readFileStdin()
 		} else {
-			out = os.Stdout
+			name, text, err = cmd.readFileOS(filename)
+		}
+		if err != nil {
+			return err
 		}
 
-		if err := tmpl.Execute(out, data); err != nil {
-			return fmt.Errorf("%s: %w", filename, err)
+		var tmpl *template.Template
+		if t == nil {
+			t = template.New(name)
+			if cmd.ErrMissingKey {
+				t.Option("missingkey=error")
+			}
+			t.Funcs(sprig.TxtFuncMap())
+			t.Funcs(internalFunctions.FuncMap())
+			t.Funcs(internalFunctions.TemplateFuncMap(t))
 		}
+		if name == t.Name() {
+			tmpl = t
+		} else {
+			tmpl = t.New(name)
+		}
+
+		cmd.debugf("new template: filename=%s name=%s\n", filename, name)
+		if _, err := tmpl.Parse(text); err != nil {
+			return fmt.Errorf("failed to parse template file %s: %w", filename, err)
+		}
+	}
+
+	data, err := cmd.data()
+	if err != nil {
+		return err
+	}
+
+	exec := t
+	if cmd.TemplateName != "" {
+		exec = t.Lookup(cmd.TemplateName)
+		if exec == nil {
+			return cli.UsageErrorf("template not defined: %s", cmd.TemplateName)
+		}
+	}
+
+	cmd.debugf(t.DefinedTemplates())
+	cmd.debugf("executing template: %s", exec.Name())
+	if err := exec.Execute(os.Stdout, data); err != nil {
+		return fmt.Errorf("failed to execute template: %w", err)
 	}
 
 	return nil
 }
 
-func (cmd *Cmd) newTemplate() *template.Template {
-	t := template.New("")
-	if cmd.ErrMissingKey {
-		t.Option("missingkey=error")
-	}
-	t.Funcs(sprig.TxtFuncMap())
-	t.Funcs(template.FuncMap{
-		"must": func(v any) (any, error) {
-			if v == nil {
-				return nil, fmt.Errorf("missing")
-			}
-			if s, ok := v.(string); ok {
-				if s == "" {
-					return nil, fmt.Errorf("missing")
-				}
-			}
-			return v, nil
-		},
-		"parseUrl": parseUrlInfo,
-	})
-	return t
-}
-
-type urlInfo struct {
-	Scheme   string
-	Username string
-	Password string
-	Hostname string
-	Port     string
-	Path     string
-	Query    map[string][]string
-	Fragment string
-}
-
-func parseUrlInfo(s string) (urlInfo, error) {
-	u, err := url.Parse(s)
+func (cmd *Cmd) readFileStdin() (string, string, error) {
+	cmd.debugf("reading template from stdin")
+	data, err := io.ReadAll(os.Stdin)
 	if err != nil {
-		return urlInfo{}, err
+		return "", "", fmt.Errorf("failed to read template from stdin: %w", err)
 	}
+	return "-", string(data), nil
+}
 
-	password, _ := u.User.Password()
-
-	return urlInfo{
-		Scheme:   u.Scheme,
-		Username: u.User.Username(),
-		Password: password,
-		Hostname: u.Hostname(),
-		Port:     u.Port(),
-		Path:     u.Path,
-		Query:    u.Query(),
-		Fragment: u.Fragment,
-	}, nil
+func (cmd *Cmd) readFileOS(filename string) (string, string, error) {
+	cmd.debugf("reading template from file: %s", filename)
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to read template file %s: %w", filename, err)
+	}
+	return filepath.Base(filename), string(data), nil
 }

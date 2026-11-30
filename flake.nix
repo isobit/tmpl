@@ -16,7 +16,7 @@
           pname = "tmpl";
           version = self.shortRev or self.dirtyShortRev or "dev";
           src = self;
-          vendorHash = "sha256-BPPfRFob5KkK3JO8RmhiZlInL+d0EmOPvFo0efOfiWQ=";
+          vendorHash = "sha256-8oZ4hFKv9mkpq7Ov9q4mOQGw1Qu0dbRvj+kAuQ2BJdo=";
 
           meta = {
             description = "A very simple text file template renderer";

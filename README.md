@@ -12,7 +12,7 @@ OPTIONS:
     -e, --err-missing-key       error for missing keys
     -d, --data-file <FILENAME>  file to load data from (can be specified multiple times)
     -D, --data <KEY=VAL>        set top-level data keys (can be specified multiple times)
-    -i, --in-place              write to output files instead of writing to stdout
+    -t, --template-name <NAME>  name of the defined template to execute (defaults to the first file)
 
 DESCRIPTION:
     Render STDIN and/or template file args using Go's text/template engine.
@@ -25,6 +25,11 @@ DESCRIPTION:
     JSON/TOML/YAML data file. All environment variables are available by
     default on the ".Env" data key.
 
-    When -i/--in-place is specified, output is written to the same file
-    name as each template file, but with the ".tmpl" extension trimmed.
+    A data value of the form KEY=@FILENAME loads the file's contents as a
+    string, e.g. -D Body=@post.md. Use KEY=@@... for a literal value that
+    starts with "@".
+
+    Pass "-" as a file argument to read a template from STDIN. All template
+    files are parsed together, so they can define and reference each other.
+    Output is always written to stdout.
 ```
